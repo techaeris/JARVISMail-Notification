@@ -23,6 +23,7 @@ from typing import Any
 DEFAULT_VOLUME = 0.6
 DEFAULT_COOLDOWN_SECONDS = 3.0
 DEFAULT_RESPECT_DND = True
+DEFAULT_RESPECT_LOCK = True
 DEFAULT_MATCH_APPS = [
     "Proton Mail",
     "Thunderbird",
@@ -90,6 +91,7 @@ class ConfigLoader:
             "soundPath": "",
             "matchApps": list(DEFAULT_MATCH_APPS),
             "respectDnd": DEFAULT_RESPECT_DND,
+            "respectLock": DEFAULT_RESPECT_LOCK,
         }
 
     def get(self) -> dict[str, Any]:
@@ -138,6 +140,10 @@ class ConfigLoader:
         if isinstance(respect_dnd, bool):
             cfg["respectDnd"] = respect_dnd
 
+        respect_lock = parsed.get("respectLock")
+        if isinstance(respect_lock, bool):
+            cfg["respectLock"] = respect_lock
+
         apps = parsed.get("matchApps")
         if isinstance(apps, list):
             cleaned = [str(item).strip() for item in apps if str(item).strip()]
@@ -165,8 +171,14 @@ def resolve_sound_file(cfg: dict[str, Any]) -> Path | None:
     return None
 
 
-def _run_quick(cmd: list[str], timeout: float = 1.0) -> str | None:
+def _run_quick(
+    cmd: list[str], timeout: float = 1.0, extra_env: dict[str, str] | None = None
+) -> str | None:
     try:
+        env = None
+        if extra_env:
+            env = os.environ.copy()
+            env.update(extra_env)
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -174,6 +186,7 @@ def _run_quick(cmd: list[str], timeout: float = 1.0) -> str | None:
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
         if proc.returncode == 0:
             return proc.stdout.strip()
@@ -183,6 +196,17 @@ def _run_quick(cmd: list[str], timeout: float = 1.0) -> str | None:
 
 
 def _check_omarchy_dnd() -> bool | None:
+    if shutil.which("omarchy-shell"):
+        out = _run_quick(
+            ["omarchy-shell", "notifications", "isDnd"],
+            timeout=0.6,
+            extra_env={"OMARCHY_SHELL_IPC_TIMEOUT": "0.5"},
+        )
+        if out == "on":
+            return True
+        if out == "off":
+            return False
+
     for rel in ("omarchy/notifications/quiet.json", "omarchy/notifications.json"):
         path = state_dir() / rel
         if not path.is_file():
@@ -197,6 +221,90 @@ def _check_omarchy_dnd() -> bool | None:
         except (OSError, ValueError):
             continue
     return None
+
+
+def is_session_locked() -> bool:
+    # 1. Omarchy lock service IPC (Wayland ext-session-lock / lock-explorer).
+    if shutil.which("omarchy-shell"):
+        out = _run_quick(
+            ["omarchy-shell", "lock", "status"],
+            timeout=0.6,
+            extra_env={"OMARCHY_SHELL_IPC_TIMEOUT": "0.5"},
+        )
+        if out:
+            try:
+                data = json.loads(out)
+                if isinstance(data, dict) and any(
+                    bool(data.get(k))
+                    for k in ("locked", "requested", "sessionLocked", "secure")
+                ):
+                    return True
+            except ValueError:
+                pass
+
+    # 2. Hyprland compositor session lock check.
+    if shutil.which("omarchy-hyprland-session-locked"):
+        try:
+            proc = subprocess.run(
+                ["omarchy-hyprland-session-locked"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.6,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # 3. systemd-logind LockedHint on the active session.
+    if shutil.which("loginctl"):
+        sid = os.environ.get("XDG_SESSION_ID") or "auto"
+        out = _run_quick(
+            ["loginctl", "show-session", sid, "-p", "LockedHint", "--value"],
+            timeout=0.6,
+        )
+        if out == "yes":
+            return True
+    elif shutil.which("gdbus"):
+        out = _run_quick(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                "/org/freedesktop/login1/session/auto",
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.login1.Session",
+                "LockedHint",
+            ],
+            timeout=0.6,
+        )
+        if out and "true" in out.lower():
+            return True
+
+    # 4. Freedesktop / GNOME / Cinnamon ScreenSaver GetActive.
+    if shutil.which("gdbus"):
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        targets: list[tuple[str, str, str]] = [
+            ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver.GetActive"),
+        ]
+        if "gnome" in desktop:
+            targets.insert(0, ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver.GetActive"))
+        elif "cinnamon" in desktop:
+            targets.insert(0, ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver", "org.cinnamon.ScreenSaver.GetActive"))
+        for dest, obj_path, method in targets:
+            out = _run_quick(
+                ["gdbus", "call", "--session", "--dest", dest, "--object-path", obj_path, "--method", method],
+                timeout=0.5,
+            )
+            if out and "true" in out.lower():
+                return True
+
+    return False
 
 
 def _check_kde_dnd() -> bool:
@@ -509,6 +617,14 @@ def main() -> int:
             app_name, summary, body = parsed
             cfg = config_loader.get()
             if not matches_mail_client(app_name, summary, body, cfg["matchApps"]):
+                continue
+
+            if cfg["respectLock"] and is_session_locked():
+                if args.verbose:
+                    print(
+                        f"jarvismail-daemon: session locked, suppressing alert for {app_name!r}",
+                        file=sys.stderr,
+                    )
                 continue
 
             if cfg["respectDnd"] and is_dnd_active():

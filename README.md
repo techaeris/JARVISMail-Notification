@@ -14,7 +14,7 @@ Plays a JARVIS-style *"You've got mail... Sir"* audio alert whenever a desktop m
 - **Multi-Client Email Support:** Matches common desktop and webmail clients case-insensitively out of the box—not tied to any single email provider (`Proton Mail`, `Thunderbird`, `Betterbird`, `Geary`, `Evolution`, `Mailspring`, `KMail`, `Claws Mail`, `Fastmail`, `Roundcube`, `Gmail`, `Outlook`), and fully extensible via `config.json`.
 - **Omarchy 4.5 / 4.6+ Native Service Integration:** Runs directly inside `omarchy-shell` as a `"service"` plugin with zero extra Quickshell processes and zero idle polling.
 - **Universal Linux Standalone Fallback:** Includes a standard-library Python D-Bus listener + `systemd --user` service for Arch, Fedora, Ubuntu, GNOME, KDE Plasma, Sway, Hyprland, and other Linux desktops.
-- **Do Not Disturb Aware:** Respects Omarchy's Do Not Disturb (`quiet.json` / `dnd`) and common desktop DND states in standalone mode (`gsettings`, KDE Plasma, `dunst`, `swaync`, `mako`, `xfce4-notifyd`).
+- **Do Not Disturb & Lock Screen Aware:** Respects Omarchy's Do Not Disturb (`omarchy-shell notifications isDnd` / `quiet.json`), lock screen state (`omarchy-shell lock status`, `omarchy-hyprland-session-locked`, and `systemd-logind` `LockedHint`), and common desktop DND/screensaver states in standalone mode (`gsettings`, KDE Plasma, `dunst`, `swaync`, `mako`, `xfce4-notifyd`).
 - **Burst Cooldown:** Built-in 3-second cooldown prevents overlapping voices when multiple emails arrive at once.
 - **Custom Audio & Volume:** Tuned default volume (`0.6`) with live overrides for volume, cooldown, mail client filters, DND behavior, or your own `.wav`/`.ogg` alert sound.
 
@@ -125,6 +125,7 @@ Both the Omarchy service plugin and the standalone daemon read `~/.config/jarvis
   "cooldownSeconds": 3,
   "soundPath": "~/.config/jarvismail/custom.ogg",
   "respectDnd": true,
+  "respectLock": true,
   "matchApps": [
     "Proton Mail",
     "Thunderbird",
@@ -150,6 +151,7 @@ Both the Omarchy service plugin and the standalone daemon read `~/.config/jarvis
 | `soundPath` | string | `""` | Optional path to a custom `.wav`, `.ogg`, or `.mp3` alert file (`~/` supported). |
 | `matchApps` | string[] | 12 common clients | Case-insensitive substrings matched against notification app name, origin, and summary. |
 | `respectDnd` | boolean | `true` | Suppress audio alerts while Do Not Disturb is enabled. |
+| `respectLock` | boolean | `true` | Suppress audio alerts while the screen/session is locked or transitioning to sleep. |
 
 ## License & Audio Attribution Notice
 
