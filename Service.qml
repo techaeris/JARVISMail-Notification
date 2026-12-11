@@ -1,0 +1,387 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+// Native Omarchy 4.5 / 4.6+ background service plugin for JARVISMail Notification.
+// Watches Omarchy's notification state files inside the running omarchy-shell
+// process (no second Quickshell instance) and plays a PipeWire audio alert when
+// a matching desktop mail notification arrives.
+Item {
+  id: root
+
+  // Injected by omarchy-shell's service plugin loader.
+  property var shell: null
+  property string omarchyPath: Quickshell.env("OMARCHY_PATH")
+
+  // Tuned defaults (overridable via ~/.config/jarvismail/config.json).
+  readonly property real defaultVolume: 0.6
+  readonly property real defaultCooldownSeconds: 3.0
+  readonly property bool defaultRespectDnd: true
+  readonly property var defaultMatchApps: [
+    "Proton Mail",
+    "Thunderbird",
+    "Betterbird",
+    "Geary",
+    "Evolution",
+    "Mailspring",
+    "KMail",
+    "Claws Mail",
+    "Fastmail",
+    "Roundcube",
+    "Gmail",
+    "Outlook"
+  ]
+
+  readonly property string homeDir: Quickshell.env("HOME")
+  readonly property string configDir: {
+    const xdg = Quickshell.env("XDG_CONFIG_HOME")
+    return (xdg ? xdg : root.homeDir + "/.config") + "/jarvismail"
+  }
+  readonly property string configPath: root.configDir + "/config.json"
+  readonly property string customSoundPath: root.configDir + "/custom.wav"
+  readonly property string bundledSoundPath: root.fileUrlToPath(String(Qt.resolvedUrl("assets/jarvis-mail.wav")))
+
+  readonly property string omarchyStateDir: {
+    const xdg = Quickshell.env("XDG_STATE_HOME")
+    return (xdg ? xdg : root.homeDir + "/.local/state") + "/omarchy"
+  }
+  readonly property string notificationsDir: root.omarchyStateDir + "/notifications"
+  readonly property string livePath: root.notificationsDir + "/live.json"
+  readonly property string historyPath: root.notificationsDir + "/history.json"
+  readonly property string quietPath: root.notificationsDir + "/quiet.json"
+  readonly property string legacyStatePath: root.omarchyStateDir + "/notifications.json"
+
+  // Effective runtime settings.
+  property real volume: root.defaultVolume
+  property int cooldownMs: Math.round(root.defaultCooldownSeconds * 1000)
+  property string configuredSoundPath: ""
+  property var matchApps: root.defaultMatchApps
+  property bool respectDnd: root.defaultRespectDnd
+
+  // Runtime state.
+  property bool doNotDisturb: false
+  property bool quietFileHasValue: false
+  property bool liveInitialized: false
+  property bool historyInitialized: false
+  property double startedAtSec: Date.now() / 1000.0
+  property double lastPlayedMs: 0
+  property var seenKeys: ({})
+  property var seenOrder: []
+
+  function fileUrlToPath(url) {
+    const text = String(url || "")
+    if (text.indexOf("file://") === 0) {
+      try {
+        return decodeURIComponent(text.slice(7))
+      } catch (e) {
+        return text.slice(7)
+      }
+    }
+    return text
+  }
+
+  function expandHome(path) {
+    const text = String(path || "").trim()
+    if (!text) return ""
+    if (text === "~") return root.homeDir
+    if (text.indexOf("~/") === 0) return root.homeDir + text.slice(1)
+    return text
+  }
+
+  function formatVolume(value) {
+    let clamped = Math.max(0.0, Math.min(2.0, Number(value)))
+    if (!isFinite(clamped)) clamped = root.defaultVolume
+    return String(Math.round(clamped * 1000) / 1000)
+  }
+
+  function applyConfig(text) {
+    let nextVolume = root.defaultVolume
+    let nextCooldownSec = root.defaultCooldownSeconds
+    let nextSoundPath = ""
+    let nextMatchApps = root.defaultMatchApps
+    let nextRespectDnd = root.defaultRespectDnd
+
+    const raw = String(text || "").trim()
+    if (raw.length > 0 && raw.length <= 262144) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (typeof parsed.volume === "number" && isFinite(parsed.volume))
+            nextVolume = Math.max(0.0, Math.min(2.0, parsed.volume))
+          if (typeof parsed.cooldownSeconds === "number" && isFinite(parsed.cooldownSeconds))
+            nextCooldownSec = Math.max(0.0, Math.min(3600.0, parsed.cooldownSeconds))
+          if (typeof parsed.soundPath === "string")
+            nextSoundPath = root.expandHome(parsed.soundPath)
+          if (typeof parsed.respectDnd === "boolean")
+            nextRespectDnd = parsed.respectDnd
+          if (Array.isArray(parsed.matchApps)) {
+            const cleaned = []
+            for (let i = 0; i < parsed.matchApps.length; i++) {
+              const item = String(parsed.matchApps[i] || "").trim()
+              if (item.length > 0) cleaned.push(item)
+            }
+            if (cleaned.length > 0) nextMatchApps = cleaned
+          }
+        }
+      } catch (e) {
+        // Keep defaults on malformed user config.
+      }
+    }
+
+    root.volume = nextVolume
+    root.cooldownMs = Math.round(nextCooldownSec * 1000)
+    root.configuredSoundPath = nextSoundPath
+    root.matchApps = nextMatchApps
+    root.respectDnd = nextRespectDnd
+  }
+
+  function parseDndFromJson(text) {
+    const raw = String(text || "").trim()
+    if (!raw || raw.length > 262144) return null
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+      if (typeof parsed.dnd === "boolean") return parsed.dnd
+      if (typeof parsed.doNotDisturb === "boolean") return parsed.doNotDisturb
+    } catch (e) {
+      return null
+    }
+    return null
+  }
+
+  function refreshDnd() {
+    const primary = root.parseDndFromJson(quietReader.text())
+    if (primary !== null) {
+      root.quietFileHasValue = true
+      root.doNotDisturb = primary
+      return
+    }
+    root.quietFileHasValue = false
+    const fallback = root.parseDndFromJson(legacyReader.text())
+    if (fallback !== null) root.doNotDisturb = fallback
+  }
+
+  function rememberKey(key) {
+    if (!key) return
+    if (root.seenKeys[key]) return
+    root.seenKeys[key] = true
+    root.seenOrder.push(key)
+    if (root.seenOrder.length > 500) {
+      const dropCount = root.seenOrder.length - 400
+      for (let i = 0; i < dropCount; i++) {
+        delete root.seenKeys[root.seenOrder[i]]
+      }
+      root.seenOrder = root.seenOrder.slice(dropCount)
+    }
+  }
+
+  function extractOriginHost(body) {
+    const text = String(body || "")
+    const match = text.match(/^\s*<a\s+href="https?:\/\/([^/"'>\s]+)[^"]*"[^>]*>/i)
+    return match ? String(match[1] || "") : ""
+  }
+
+  function matchesMailClient(entry) {
+    if (!entry || typeof entry !== "object") return false
+    const fields = [
+      String(entry.app || ""),
+      String(entry.source || ""),
+      String(entry.summary || ""),
+      root.extractOriginHost(entry.rawBody || entry.body || "")
+    ]
+    const apps = root.matchApps || root.defaultMatchApps
+    for (let i = 0; i < apps.length; i++) {
+      const needle = String(apps[i] || "").trim().toLowerCase()
+      if (!needle) continue
+      const compactNeedle = needle.replace(/[\s_-]+/g, "")
+      for (let j = 0; j < fields.length; j++) {
+        const hay = fields[j].toLowerCase()
+        if (!hay) continue
+        if (hay.indexOf(needle) !== -1) return true
+        if (compactNeedle.length >= 4 && hay.replace(/[\s_-]+/g, "").indexOf(compactNeedle) !== -1)
+          return true
+      }
+    }
+    return false
+  }
+
+  function playAlert() {
+    const preferred = root.configuredSoundPath ? root.configuredSoundPath : root.customSoundPath
+    const script =
+      'sound="$1"; [ -f "$sound" ] || sound="$2"; [ -f "$sound" ] || exit 0; ' +
+      'if command -v pw-play >/dev/null 2>&1; then exec pw-play "--volume=$3" "$sound"; ' +
+      'elif command -v paplay >/dev/null 2>&1; then exec paplay "$sound"; ' +
+      'elif command -v ffplay >/dev/null 2>&1; then exec ffplay -nodisp -autoexit -loglevel quiet "$sound"; fi'
+    Quickshell.execDetached([
+      "sh", "-c", script, "_",
+      preferred,
+      root.bundledSoundPath,
+      root.formatVolume(root.volume)
+    ])
+  }
+
+  function maybePlayForEntry(entry) {
+    if (root.respectDnd && root.doNotDisturb) return
+    if (!root.matchesMailClient(entry)) return
+    const now = Date.now()
+    if (root.cooldownMs > 0 && (now - root.lastPlayedMs) < root.cooldownMs) return
+    root.lastPlayedMs = now
+    root.playAlert()
+  }
+
+  function parseEntries(text) {
+    const raw = String(text || "").trim()
+    if (!raw || raw.length > 4194304) return []
+    try {
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    } catch (e) {
+      return []
+    }
+  }
+
+  function processLive(text, seedOnly) {
+    const entries = root.parseEntries(text)
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      if (!entry || typeof entry !== "object") continue
+      const key = String(entry.key || "")
+      if (!key) continue
+      if (root.seenKeys[key]) continue
+      root.rememberKey(key)
+      if (seedOnly) continue
+      const ts = Number(entry.ts || 0)
+      if (ts > 0 && ts < root.startedAtSec - 2.0) continue
+      root.maybePlayForEntry(entry)
+    }
+    root.liveInitialized = true
+  }
+
+  function processHistory(text, seedOnly) {
+    const entries = root.parseEntries(text)
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      if (!entry || typeof entry !== "object") continue
+      const key = String(entry.key || "")
+      if (!key) continue
+      if (root.seenKeys[key]) continue
+      root.rememberKey(key)
+      if (seedOnly || root.respectDnd) continue
+      const ts = Number(entry.ts || 0)
+      if (ts > 0 && ts < root.startedAtSec - 2.0) continue
+      root.maybePlayForEntry(entry)
+    }
+    root.historyInitialized = true
+  }
+
+  // User config watcher (~/.config/jarvismail/config.json).
+  FileView {
+    id: configReader
+    path: root.configPath
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+  FileView {
+    id: configWatcher
+    path: root.configPath
+    watchChanges: true
+    printErrors: false
+    preload: false
+    onFileChanged: {
+      configWatcher.reload()
+      configReader.reload()
+      root.applyConfig(configReader.text())
+    }
+  }
+
+  // Omarchy Do Not Disturb watcher (quiet.json + legacy notifications.json).
+  FileView {
+    id: quietReader
+    path: root.quietPath
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+  FileView {
+    id: quietWatcher
+    path: root.quietPath
+    watchChanges: true
+    printErrors: false
+    preload: false
+    onFileChanged: {
+      quietWatcher.reload()
+      quietReader.reload()
+      root.refreshDnd()
+    }
+  }
+  FileView {
+    id: legacyReader
+    path: root.legacyStatePath
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+  FileView {
+    id: legacyWatcher
+    path: root.legacyStatePath
+    watchChanges: true
+    printErrors: false
+    preload: false
+    onFileChanged: {
+      legacyWatcher.reload()
+      legacyReader.reload()
+      if (!root.quietFileHasValue) root.refreshDnd()
+    }
+  }
+
+  // Omarchy live notifications store watcher.
+  FileView {
+    id: liveReader
+    path: root.livePath
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+  FileView {
+    id: liveWatcher
+    path: root.livePath
+    watchChanges: true
+    printErrors: false
+    preload: false
+    onFileChanged: {
+      liveWatcher.reload()
+      liveReader.reload()
+      root.processLive(liveReader.text(), !root.liveInitialized)
+    }
+  }
+
+  // Omarchy history store watcher (used to keep seen keys synchronized and to
+  // allow alerts while DND is active if the user sets respectDnd: false).
+  FileView {
+    id: historyReader
+    path: root.historyPath
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+  FileView {
+    id: historyWatcher
+    path: root.historyPath
+    watchChanges: true
+    printErrors: false
+    preload: false
+    onFileChanged: {
+      historyWatcher.reload()
+      historyReader.reload()
+      root.processHistory(historyReader.text(), !root.historyInitialized)
+    }
+  }
+
+  Component.onCompleted: {
+    root.applyConfig(configReader.text())
+    root.refreshDnd()
+    root.processLive(liveReader.text(), true)
+    root.processHistory(historyReader.text(), true)
+  }
+}

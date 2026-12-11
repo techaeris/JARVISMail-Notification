@@ -1,0 +1,14 @@
+[Unit]
+Description=JARVISMail Notification Audio Alert Daemon
+Documentation=https://github.com/techaeris/JARVISMail-Notification
+After=graphical-session.target dbus.service pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/jarvismail/jarvismail-daemon.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target default.target
