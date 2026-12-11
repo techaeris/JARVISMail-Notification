@@ -1,5 +1,7 @@
 # JARVISMail Notification
 
+![JARVISMail Notification](assets/banner.jpg)
+
 > [!NOTE]
 > **Unmaintained / Fork-Friendly Notice:** This project is shared **as-is** and is **not actively maintained**. Issues and pull requests may not be monitored or answered. Anyone is welcome to use, fork, or modify it however they wish.
 
