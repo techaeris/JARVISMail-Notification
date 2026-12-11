@@ -46,12 +46,6 @@ The installer copies the daemon and audio clip to `~/.local/share/jarvismail/`, 
 systemctl --user enable --now jarvismail.service
 ```
 
-To uninstall later:
-
-```bash
-./standalone/install.sh --uninstall
-```
-
 ### Standalone Requirements
 
 - `python3` (standard library only — no `pip` packages required)
@@ -60,6 +54,44 @@ To uninstall later:
   1. `pw-play` (**PipeWire**, recommended)
   2. `paplay` (**PulseAudio** / `pipewire-pulse`)
   3. `ffplay` (**FFmpeg**)
+
+## Uninstall / Removal
+
+### Omarchy (4.5 / 4.6+)
+
+Remove the plugin cleanly with the Omarchy CLI:
+
+```bash
+omarchy plugin remove io.github.techaeris.jarvismail-notification
+```
+
+If you created custom configuration or audio overrides, you can optionally remove them as well:
+
+```bash
+rm -rf ~/.config/jarvismail
+```
+
+### Standalone Linux
+
+Run the uninstaller script from the cloned repository:
+
+```bash
+./standalone/install.sh --uninstall
+```
+
+Or remove the service and files manually:
+
+```bash
+systemctl --user disable --now jarvismail.service
+rm -rf ~/.local/share/jarvismail ~/.config/systemd/user/jarvismail.service
+systemctl --user daemon-reload
+```
+
+Optionally remove any user configuration or custom sound overrides:
+
+```bash
+rm -rf ~/.config/jarvismail
+```
 
 ## Testing & Customization
 
