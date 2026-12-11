@@ -17,7 +17,7 @@ Item {
   readonly property real defaultVolume: 0.6
   readonly property real defaultCooldownSeconds: 3.0
   readonly property bool defaultRespectDnd: true
-  readonly property bool defaultRespectLock: true
+  readonly property bool defaultSilenceWhileLocked: true
   readonly property var defaultMatchApps: [
     "Proton Mail",
     "Thunderbird",
@@ -58,7 +58,7 @@ Item {
   property string configuredSoundPath: ""
   property var matchApps: root.defaultMatchApps
   property bool respectDnd: root.defaultRespectDnd
-  property bool respectLock: root.defaultRespectLock
+  property bool silenceWhileLocked: root.defaultSilenceWhileLocked
 
   // Runtime state.
   property bool doNotDisturb: false
@@ -102,7 +102,7 @@ Item {
     let nextSoundPath = ""
     let nextMatchApps = root.defaultMatchApps
     let nextRespectDnd = root.defaultRespectDnd
-    let nextRespectLock = root.defaultRespectLock
+    let nextSilenceWhileLocked = root.defaultSilenceWhileLocked
 
     const raw = String(text || "").trim()
     if (raw.length > 0 && raw.length <= 262144) {
@@ -117,8 +117,10 @@ Item {
             nextSoundPath = root.expandHome(parsed.soundPath)
           if (typeof parsed.respectDnd === "boolean")
             nextRespectDnd = parsed.respectDnd
-          if (typeof parsed.respectLock === "boolean")
-            nextRespectLock = parsed.respectLock
+          if (typeof parsed.silenceWhileLocked === "boolean")
+            nextSilenceWhileLocked = parsed.silenceWhileLocked
+          else if (typeof parsed.respectLock === "boolean")
+            nextSilenceWhileLocked = parsed.respectLock
           if (Array.isArray(parsed.matchApps)) {
             const cleaned = []
             for (let i = 0; i < parsed.matchApps.length; i++) {
@@ -138,7 +140,7 @@ Item {
     root.configuredSoundPath = nextSoundPath
     root.matchApps = nextMatchApps
     root.respectDnd = nextRespectDnd
-    root.respectLock = nextRespectLock
+    root.silenceWhileLocked = nextSilenceWhileLocked
   }
 
   function parseDndFromJson(text) {
@@ -235,6 +237,14 @@ Item {
       '      --method org.freedesktop.DBus.Properties.Get org.freedesktop.login1.Session LockedHint 2>/dev/null || true); ' +
       '    case "$lh" in *true*) exit 0 ;; esac; ' +
       '  fi; ' +
+      '  if command -v busctl >/dev/null 2>&1; then ' +
+      '    slp=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null || true); ' +
+      '    case "$slp" in *true*) exit 0 ;; esac; ' +
+      '  elif command -v gdbus >/dev/null 2>&1; then ' +
+      '    slp=$(gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 ' +
+      '      --method org.freedesktop.DBus.Properties.Get org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null || true); ' +
+      '    case "$slp" in *true*) exit 0 ;; esac; ' +
+      '  fi; ' +
       'fi; ' +
       'if command -v pw-play >/dev/null 2>&1; then exec pw-play "--volume=$3" "$sound"; ' +
       'elif command -v paplay >/dev/null 2>&1; then exec paplay "$sound"; ' +
@@ -245,7 +255,7 @@ Item {
       root.bundledSoundPath,
       root.formatVolume(root.volume),
       root.respectDnd ? "1" : "0",
-      root.respectLock ? "1" : "0"
+      root.silenceWhileLocked ? "1" : "0"
     ])
   }
 
@@ -254,7 +264,7 @@ Item {
     if (!root.quietFileHasValue) legacyReader.reload()
     root.refreshDnd()
     if (root.respectDnd && root.doNotDisturb) return
-    if (root.respectLock && root.shell && root.shell.sessionLocked === true) return
+    if (root.silenceWhileLocked && root.shell && root.shell.sessionLocked === true) return
     if (!root.matchesMailClient(entry)) return
     const now = Date.now()
     if (root.cooldownMs > 0 && (now - root.lastPlayedMs) < root.cooldownMs) return

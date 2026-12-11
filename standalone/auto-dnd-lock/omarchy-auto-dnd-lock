@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Optional opt-in Omarchy 4.6+ helper: automatically enable Do Not Disturb
+when the screen locks or the system prepares to suspend, and restore it on
+unlock/resume without overriding manually enabled DND.
+
+Watches:
+  1. org.freedesktop.login1 on the system bus (via gdbus monitor) for:
+     - PrepareForSleep (true/false)
+     - LockedHint PropertiesChanged (true/false) and Lock/Unlock signals
+  2. Omarchy shell lock events (via journalctl --user -f -t omarchy-shell)
+     for Wayland WlSessionLock transitions, confirmed via `omarchy-shell lock status`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+STATE_FILE = (
+    Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "omarchy-auto-dnd-was-on"
+)
+IPC_TIMEOUT = "0.8"
+
+RE_PREPARE_SLEEP = re.compile(
+    r"org\.freedesktop\.login1\.Manager\.PrepareForSleep\s*\(\s*(true|false)\s*,?\s*\)",
+    re.IGNORECASE,
+)
+RE_LOCKED_HINT = re.compile(
+    r"'LockedHint'\s*:\s*<\s*(true|false)\s*>",
+    re.IGNORECASE,
+)
+RE_SESSION_LOCK_SIG = re.compile(
+    r"org\.freedesktop\.login1\.Session\.(Lock|Unlock)\s*\(\s*\)"
+)
+
+
+def log(msg: str) -> None:
+    print(f"omarchy-auto-dnd-lock: {msg}", file=sys.stderr, flush=True)
+
+
+def run_cmd(
+    cmd: list[str], timeout: float = 1.5, extra_env: dict[str, str] | None = None
+) -> tuple[int, str]:
+    try:
+        env = None
+        if extra_env:
+            env = os.environ.copy()
+            env.update(extra_env)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+        return proc.returncode, proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def resolve_session_object_path() -> str | None:
+    for sid in (os.environ.get("XDG_SESSION_ID", "").strip(), "auto"):
+        if not sid:
+            continue
+        rc, out = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                "/org/freedesktop/login1",
+                "--method",
+                "org.freedesktop.login1.Manager.GetSession",
+                sid,
+            ],
+            timeout=1.5,
+        )
+        if rc == 0:
+            match = re.search(r"'(/org/freedesktop/login1/session/[^']+)'", out)
+            if match:
+                return match.group(1)
+    return None
+
+
+def get_dnd_state() -> bool | None:
+    if shutil.which("omarchy-shell"):
+        rc, out = run_cmd(
+            ["omarchy-shell", "notifications", "isDnd"],
+            timeout=1.0,
+            extra_env={"OMARCHY_SHELL_IPC_TIMEOUT": IPC_TIMEOUT},
+        )
+        if rc == 0:
+            low = out.lower()
+            if low in ("on", "true", "1"):
+                return True
+            if low in ("off", "false", "0"):
+                return False
+
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    state_root = Path(xdg_state) if xdg_state else Path.home() / ".local" / "state"
+    for rel in ("omarchy/notifications/quiet.json", "omarchy/notifications.json"):
+        path = state_root / rel
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if isinstance(data.get("dnd"), bool):
+                    return data["dnd"]
+                if isinstance(data.get("doNotDisturb"), bool):
+                    return data["doNotDisturb"]
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def set_dnd_state(enabled: bool) -> bool:
+    if not shutil.which("omarchy-shell"):
+        return False
+    val = "true" if enabled else "false"
+    rc, out = run_cmd(
+        ["omarchy-shell", "notifications", "setDnd", val],
+        timeout=1.5,
+        extra_env={"OMARCHY_SHELL_IPC_TIMEOUT": IPC_TIMEOUT},
+    )
+    run_cmd(
+        ["omarchy-shell", "-q", "omarchy.indicators", "refresh"],
+        timeout=1.0,
+        extra_env={"OMARCHY_SHELL_IPC_TIMEOUT": IPC_TIMEOUT},
+    )
+    if rc == 0:
+        log(f"set DND -> {val} (shell replied: {out or 'ok'})")
+        return True
+    log(f"warning: failed to set DND -> {val}")
+    return False
+
+
+def is_shell_locked() -> bool:
+    if shutil.which("omarchy-shell"):
+        rc, out = run_cmd(
+            ["omarchy-shell", "lock", "status"],
+            timeout=1.0,
+            extra_env={"OMARCHY_SHELL_IPC_TIMEOUT": IPC_TIMEOUT},
+        )
+        if rc == 0 and out:
+            try:
+                data = json.loads(out)
+                if isinstance(data, dict):
+                    return any(
+                        bool(data.get(k))
+                        for k in ("locked", "requested", "sessionLocked", "secure")
+                    )
+            except ValueError:
+                pass
+
+    if shutil.which("omarchy-hyprland-session-locked"):
+        rc, _ = run_cmd(["omarchy-hyprland-session-locked"], timeout=0.8)
+        if rc == 0:
+            return True
+
+    return False
+
+
+def is_logind_locked(session_path: str | None) -> bool:
+    if shutil.which("loginctl"):
+        sid = os.environ.get("XDG_SESSION_ID", "").strip() or "auto"
+        rc, out = run_cmd(
+            ["loginctl", "show-session", sid, "-p", "LockedHint", "--value"],
+            timeout=1.0,
+        )
+        if rc == 0 and out == "yes":
+            return True
+    elif session_path and shutil.which("gdbus"):
+        rc, out = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                session_path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.login1.Session",
+                "LockedHint",
+            ],
+            timeout=1.0,
+        )
+        if rc == 0 and "true" in out.lower():
+            return True
+    return False
+
+
+def read_state_flag() -> str | None:
+    try:
+        if STATE_FILE.is_symlink() or not STATE_FILE.is_file():
+            return None
+        return STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def write_state_flag(was_on: bool) -> None:
+    try:
+        if STATE_FILE.is_symlink():
+            STATE_FILE.unlink()
+        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(STATE_FILE), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("1\n" if was_on else "0\n")
+    except OSError as exc:
+        log(f"warning: failed to write {STATE_FILE}: {exc}")
+
+
+def remove_state_flag() -> None:
+    try:
+        if STATE_FILE.exists() or STATE_FILE.is_symlink():
+            STATE_FILE.unlink()
+    except OSError as exc:
+        log(f"warning: failed to remove {STATE_FILE}: {exc}")
+
+
+class AutoDndController:
+    def __init__(self, session_path: str | None) -> None:
+        self.session_path = session_path
+        self._lock = threading.Lock()
+        self.sleeping = False
+        self.logind_locked = is_logind_locked(session_path)
+        self.shell_locked = is_shell_locked()
+        self.stop_event = threading.Event()
+        self._procs: list[subprocess.Popen[str]] = []
+
+    def register_proc(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._procs.append(proc)
+
+    def unregister_proc(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if proc in self._procs:
+                self._procs.remove(proc)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self._lock:
+            for proc in list(self._procs):
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+
+    def reconcile(self, reason: str) -> None:
+        with self._lock:
+            should_silence = self.sleeping or self.logind_locked or self.shell_locked
+            flag = read_state_flag()
+
+            if should_silence:
+                if flag is None:
+                    current_dnd = get_dnd_state()
+                    was_on = bool(current_dnd) if current_dnd is not None else False
+                    write_state_flag(was_on)
+                    if was_on:
+                        log(f"{reason}: DND was already enabled manually; preserving state")
+                    else:
+                        log(f"{reason}: enabling DND automatically")
+                        set_dnd_state(True)
+                elif flag == "0" and get_dnd_state() is False:
+                    log(f"{reason}: re-asserting DND during active lock/sleep")
+                    set_dnd_state(True)
+            else:
+                if flag is not None:
+                    if flag == "0":
+                        log(f"{reason}: session unlocked and awake; restoring DND -> false")
+                        set_dnd_state(False)
+                    else:
+                        log(f"{reason}: session unlocked and awake; keeping manual DND enabled")
+                    remove_state_flag()
+
+    def watch_login1(self) -> None:
+        cmd = ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"]
+        while not self.stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                log(f"failed to start gdbus monitor: {exc}")
+                self.stop_event.wait(3)
+                continue
+
+            self.register_proc(proc)
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self.stop_event.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+
+                m_sleep = RE_PREPARE_SLEEP.search(line)
+                if m_sleep:
+                    going_to_sleep = m_sleep.group(1).lower() == "true"
+                    with self._lock:
+                        self.sleeping = going_to_sleep
+                        if not going_to_sleep:
+                            self.shell_locked = is_shell_locked()
+                            self.logind_locked = is_logind_locked(self.session_path)
+                    self.reconcile(f"PrepareForSleep({going_to_sleep})")
+                    continue
+
+                if self.session_path and not line.startswith(self.session_path + ":"):
+                    continue
+
+                m_hint = RE_LOCKED_HINT.search(line)
+                if m_hint:
+                    locked = m_hint.group(1).lower() == "true"
+                    with self._lock:
+                        self.logind_locked = locked
+                        if not locked:
+                            self.shell_locked = is_shell_locked()
+                    self.reconcile(f"LockedHint({locked})")
+                    continue
+
+                m_sig = RE_SESSION_LOCK_SIG.search(line)
+                if m_sig:
+                    locked = m_sig.group(1) == "Lock"
+                    with self._lock:
+                        self.logind_locked = locked
+                        if not locked:
+                            self.shell_locked = is_shell_locked()
+                    self.reconcile(f"Session.{m_sig.group(1)}")
+
+            self.unregister_proc(proc)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if not self.stop_event.is_set():
+                self.stop_event.wait(2)
+
+    def watch_omarchy_lock_journal(self) -> None:
+        if not shutil.which("journalctl"):
+            return
+        cmd = [
+            "journalctl",
+            "--user",
+            "-f",
+            "-n",
+            "0",
+            "-t",
+            "omarchy-shell",
+            "--output=cat",
+        ]
+        while not self.stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                log(f"failed to start journalctl watcher: {exc}")
+                self.stop_event.wait(3)
+                continue
+
+            self.register_proc(proc)
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self.stop_event.is_set():
+                    break
+                if "omarchy lock " not in raw_line:
+                    continue
+                line = raw_line.strip()
+                if (
+                    line.endswith("lock-requested")
+                    or line.endswith("session-locked=true")
+                    or line.endswith("secure=true")
+                ):
+                    with self._lock:
+                        self.shell_locked = True
+                    self.reconcile("omarchy-lock(locked)")
+                elif line.endswith("unlocked") or line.endswith("session-locked=false"):
+                    locked_now = is_shell_locked()
+                    with self._lock:
+                        self.shell_locked = locked_now
+                        if not locked_now:
+                            self.logind_locked = is_logind_locked(self.session_path)
+                    self.reconcile(f"omarchy-lock(unlocked={not locked_now})")
+
+            self.unregister_proc(proc)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if not self.stop_event.is_set():
+                self.stop_event.wait(2)
+
+    def safety_reconcile_loop(self) -> None:
+        while not self.stop_event.wait(5):
+            with self._lock:
+                active = self.shell_locked or self.logind_locked or self.sleeping
+            if not active:
+                continue
+            shell_now = is_shell_locked()
+            logind_now = is_logind_locked(self.session_path)
+            with self._lock:
+                changed = (shell_now != self.shell_locked) or (
+                    logind_now != self.logind_locked
+                )
+                self.shell_locked = shell_now
+                self.logind_locked = logind_now
+            if changed:
+                self.reconcile("failsafe-reconcile")
+
+
+def main() -> int:
+    if not shutil.which("gdbus"):
+        log("error: 'gdbus' is required but was not found in PATH")
+        return 1
+
+    session_path = resolve_session_object_path()
+    controller = AutoDndController(session_path)
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        log(f"received signal {signum}, shutting down")
+        controller.stop()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    log(
+        f"started (session={session_path or 'any'}, "
+        f"shell_locked={controller.shell_locked}, "
+        f"logind_locked={controller.logind_locked})"
+    )
+    controller.reconcile("startup")
+
+    threads = [
+        threading.Thread(target=controller.watch_login1, name="login1", daemon=True),
+        threading.Thread(
+            target=controller.watch_omarchy_lock_journal,
+            name="omarchy-lock",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=controller.safety_reconcile_loop,
+            name="failsafe",
+            daemon=True,
+        ),
+    ]
+    for t in threads:
+        t.start()
+
+    while not controller.stop_event.is_set():
+        controller.stop_event.wait(1)
+
+    for t in threads:
+        t.join(timeout=2)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

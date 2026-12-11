@@ -14,7 +14,7 @@ Plays a JARVIS-style *"You've got mail... Sir"* audio alert whenever a desktop m
 - **Multi-Client Email Support:** Matches common desktop and webmail clients case-insensitively out of the box—not tied to any single email provider (`Proton Mail`, `Thunderbird`, `Betterbird`, `Geary`, `Evolution`, `Mailspring`, `KMail`, `Claws Mail`, `Fastmail`, `Roundcube`, `Gmail`, `Outlook`), and fully extensible via `config.json`.
 - **Omarchy 4.5 / 4.6+ Native Service Integration:** Runs directly inside `omarchy-shell` as a `"service"` plugin with zero extra Quickshell processes and zero idle polling.
 - **Universal Linux Standalone Fallback:** Includes a standard-library Python D-Bus listener + `systemd --user` service for Arch, Fedora, Ubuntu, GNOME, KDE Plasma, Sway, Hyprland, and other Linux desktops.
-- **Do Not Disturb & Lock Screen Aware:** Respects Omarchy's Do Not Disturb (`omarchy-shell notifications isDnd` / `quiet.json`), lock screen state (`omarchy-shell lock status`, `omarchy-hyprland-session-locked`, and `systemd-logind` `LockedHint`), and common desktop DND/screensaver states in standalone mode (`gsettings`, KDE Plasma, `dunst`, `swaync`, `mako`, `xfce4-notifyd`).
+- **Do Not Disturb, Lock Screen & Suspend Aware:** Automatically silences audio alerts while Do Not Disturb is active (`respectDnd: true`) or whenever the desktop session is locked or preparing to suspend (`silenceWhileLocked: true`). Checks Omarchy's DND and lock state (`omarchy-shell notifications isDnd`, `quiet.json`, `omarchy-shell lock status`, `omarchy-hyprland-session-locked`), `systemd-logind` (`LockedHint` and `PreparingForSleep` / `PrepareForSleep`), and common desktop DND/screensaver states in standalone mode (`gsettings`, KDE Plasma, `dunst`, `swaync`, `mako`, `xfce4-notifyd`).
 - **Burst Cooldown:** Built-in 3-second cooldown prevents overlapping voices when multiple emails arrive at once.
 - **Custom Audio & Volume:** Tuned default volume (`0.6`) with live overrides for volume, cooldown, mail client filters, DND behavior, or your own `.wav`/`.ogg` alert sound.
 
@@ -123,9 +123,9 @@ Both the Omarchy service plugin and the standalone daemon read `~/.config/jarvis
 {
   "volume": 0.6,
   "cooldownSeconds": 3,
-  "soundPath": "~/.config/jarvismail/custom.ogg",
   "respectDnd": true,
-  "respectLock": true,
+  "silenceWhileLocked": true,
+  "soundPath": "~/.config/jarvismail/custom.ogg",
   "matchApps": [
     "Proton Mail",
     "Thunderbird",
@@ -148,10 +148,30 @@ Both the Omarchy service plugin and the standalone daemon read `~/.config/jarvis
 | --- | --- | --- | --- |
 | `volume` | number (`0.0`–`2.0`) | `0.6` | Playback volume multiplier passed to `pw-play` (scaled for `paplay`/`ffplay`). |
 | `cooldownSeconds` | number | `3` | Minimum seconds between consecutive alerts to prevent email burst overlap. |
+| `respectDnd` | boolean | `true` | Suppress audio alerts while Do Not Disturb is enabled. |
+| `silenceWhileLocked` | boolean | `true` | Suppress audio alerts whenever the screen/session is locked or preparing to suspend. |
 | `soundPath` | string | `""` | Optional path to a custom `.wav`, `.ogg`, or `.mp3` alert file (`~/` supported). |
 | `matchApps` | string[] | 12 common clients | Case-insensitive substrings matched against notification app name, origin, and summary. |
-| `respectDnd` | boolean | `true` | Suppress audio alerts while Do Not Disturb is enabled. |
-| `respectLock` | boolean | `true` | Suppress audio alerts while the screen/session is locked or transitioning to sleep. |
+
+### Optional: Auto-DND on Lock & Suspend for Omarchy 4.6+ (`standalone/auto-dnd-lock/`)
+
+By default, this plugin only silences its own audio alerts when your screen locks or suspends—installing the plugin never modifies your system settings. If you are on **Omarchy 4.6+** and also want all **visual desktop toast notifications** muted automatically while locked or suspending (while preserving manually enabled Do Not Disturb), you can opt in to the included user service:
+
+```bash
+mkdir -p ~/.local/bin ~/.config/systemd/user
+install -m 0755 standalone/auto-dnd-lock/omarchy-auto-dnd-lock ~/.local/bin/omarchy-auto-dnd-lock
+install -m 0644 standalone/auto-dnd-lock/omarchy-auto-dnd-lock.service ~/.config/systemd/user/omarchy-auto-dnd-lock.service
+systemctl --user daemon-reload
+systemctl --user enable --now omarchy-auto-dnd-lock.service
+```
+
+To remove the optional auto-DND helper later:
+
+```bash
+systemctl --user disable --now omarchy-auto-dnd-lock.service
+rm -f ~/.local/bin/omarchy-auto-dnd-lock ~/.config/systemd/user/omarchy-auto-dnd-lock.service
+systemctl --user daemon-reload
+```
 
 ## License & Audio Attribution Notice
 

@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from typing import Any
 DEFAULT_VOLUME = 0.6
 DEFAULT_COOLDOWN_SECONDS = 3.0
 DEFAULT_RESPECT_DND = True
-DEFAULT_RESPECT_LOCK = True
+DEFAULT_SILENCE_WHILE_LOCKED = True
 DEFAULT_MATCH_APPS = [
     "Proton Mail",
     "Thunderbird",
@@ -91,7 +92,7 @@ class ConfigLoader:
             "soundPath": "",
             "matchApps": list(DEFAULT_MATCH_APPS),
             "respectDnd": DEFAULT_RESPECT_DND,
-            "respectLock": DEFAULT_RESPECT_LOCK,
+            "silenceWhileLocked": DEFAULT_SILENCE_WHILE_LOCKED,
         }
 
     def get(self) -> dict[str, Any]:
@@ -140,9 +141,11 @@ class ConfigLoader:
         if isinstance(respect_dnd, bool):
             cfg["respectDnd"] = respect_dnd
 
-        respect_lock = parsed.get("respectLock")
-        if isinstance(respect_lock, bool):
-            cfg["respectLock"] = respect_lock
+        silence_locked = parsed.get("silenceWhileLocked")
+        if isinstance(silence_locked, bool):
+            cfg["silenceWhileLocked"] = silence_locked
+        elif isinstance(parsed.get("respectLock"), bool):
+            cfg["silenceWhileLocked"] = parsed["respectLock"]
 
         apps = parsed.get("matchApps")
         if isinstance(apps, list):
@@ -304,7 +307,172 @@ def is_session_locked() -> bool:
             if out and "true" in out.lower():
                 return True
 
+    # 5. systemd-logind PreparingForSleep property.
+    if shutil.which("busctl"):
+        out = _run_quick(
+            [
+                "busctl",
+                "get-property",
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PreparingForSleep",
+            ],
+            timeout=0.5,
+        )
+        if out and "true" in out.lower():
+            return True
+    elif shutil.which("gdbus"):
+        out = _run_quick(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                "/org/freedesktop/login1",
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.login1.Manager",
+                "PreparingForSleep",
+            ],
+            timeout=0.5,
+        )
+        if out and "true" in out.lower():
+            return True
+
     return False
+
+
+class Login1StateTracker:
+    """Tracks org.freedesktop.login1 PrepareForSleep and LockedHint on the system bus."""
+
+    _RE_SLEEP = re.compile(
+        r"org\.freedesktop\.login1\.Manager\.PrepareForSleep\s*\(\s*(true|false)\s*,?\s*\)",
+        re.IGNORECASE,
+    )
+    _RE_LOCKED_HINT = re.compile(
+        r"'LockedHint'\s*:\s*<\s*(true|false)\s*>",
+        re.IGNORECASE,
+    )
+    _RE_SESSION_LOCK = re.compile(
+        r"org\.freedesktop\.login1\.Session\.(Lock|Unlock)\s*\(\s*\)"
+    )
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sleeping = False
+        self._locked_hint = False
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+        self._session_path = self._resolve_session_path()
+
+    @staticmethod
+    def _resolve_session_path() -> str | None:
+        if not shutil.which("gdbus"):
+            return None
+        for sid in (os.environ.get("XDG_SESSION_ID", "").strip(), "auto"):
+            if not sid:
+                continue
+            out = _run_quick(
+                [
+                    "gdbus",
+                    "call",
+                    "--system",
+                    "--dest",
+                    "org.freedesktop.login1",
+                    "--object-path",
+                    "/org/freedesktop/login1",
+                    "--method",
+                    "org.freedesktop.login1.Manager.GetSession",
+                    sid,
+                ],
+                timeout=1.0,
+            )
+            if out:
+                match = re.search(r"'(/org/freedesktop/login1/session/[^']+)'", out)
+                if match:
+                    return match.group(1)
+        return None
+
+    @property
+    def is_silenced(self) -> bool:
+        with self._lock:
+            return self._sleeping or self._locked_hint
+
+    def start(self) -> None:
+        if not shutil.which("gdbus"):
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="login1-tracker", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        proc = self._proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if self._thread:
+            self._thread.join(timeout=1.5)
+
+    def _run(self) -> None:
+        cmd = ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"]
+        while not self._stop.is_set():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError:
+                self._stop.wait(5)
+                continue
+
+            self._proc = proc
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self._stop.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+
+                m_sleep = self._RE_SLEEP.search(line)
+                if m_sleep:
+                    with self._lock:
+                        self._sleeping = m_sleep.group(1).lower() == "true"
+                    continue
+
+                if self._session_path and not line.startswith(self._session_path + ":"):
+                    continue
+
+                m_hint = self._RE_LOCKED_HINT.search(line)
+                if m_hint:
+                    with self._lock:
+                        self._locked_hint = m_hint.group(1).lower() == "true"
+                    continue
+
+                m_sig = self._RE_SESSION_LOCK.search(line)
+                if m_sig:
+                    with self._lock:
+                        self._locked_hint = m_sig.group(1) == "Lock"
+
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if not self._stop.is_set():
+                self._stop.wait(3)
 
 
 def _check_kde_dnd() -> bool:
@@ -576,10 +744,13 @@ def main() -> int:
 
     stop_requested = False
     monitor_proc: subprocess.Popen[str] | None = None
+    login1_tracker = Login1StateTracker()
+    login1_tracker.start()
 
     def handle_signal(signum: int, _frame: Any) -> None:
         nonlocal stop_requested
         stop_requested = True
+        login1_tracker.stop()
         if monitor_proc and monitor_proc.poll() is None:
             monitor_proc.terminate()
 
@@ -619,10 +790,12 @@ def main() -> int:
             if not matches_mail_client(app_name, summary, body, cfg["matchApps"]):
                 continue
 
-            if cfg["respectLock"] and is_session_locked():
+            if cfg["silenceWhileLocked"] and (
+                login1_tracker.is_silenced or is_session_locked()
+            ):
                 if args.verbose:
                     print(
-                        f"jarvismail-daemon: session locked, suppressing alert for {app_name!r}",
+                        f"jarvismail-daemon: session locked or suspending, suppressing alert for {app_name!r}",
                         file=sys.stderr,
                     )
                 continue
@@ -667,6 +840,7 @@ def main() -> int:
         if not stop_requested:
             time.sleep(2)
 
+    login1_tracker.stop()
     return 0
 
 

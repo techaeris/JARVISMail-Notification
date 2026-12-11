@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.techaeris.jarvismail-notification",
   "name": "JARVISMail Notification",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "techaeris",
   "license": "MIT",
   "description": "Plays a JARVIS-style 'You've got mail... Sir' audio alert when desktop mail notifications arrive.",
