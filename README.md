@@ -32,6 +32,9 @@ If you clone or fork the repository locally, you can validate the plugin manifes
 omarchy plugin validate /path/to/JARVISMail-Notification
 ```
 
+> [!NOTE]
+> **About the JARVIS Voice Clip:** Sorry—the original JARVIS voice clip could not be bundled on GitHub or the Omarchy Plugin Marketplace due to audio licensing restrictions, so the plugin falls back to a standard system notification sound out of the box. You can easily generate your own British AI butler voice clip on **[Fish Audio](https://fish.audio)**, export it as `.wav` (or `.ogg`), and save it to `~/.local/share/sounds/jarvis-proton-mail.wav` (or set `soundPath` in `~/.config/jarvismail/config.json`—see [Custom Sound & System Fallback](#custom-sound--system-fallback) below).
+
 ## Quick Install on Any Linux Desktop (Standalone)
 
 Clone the repository and run the user-space installer (no `sudo` required):
@@ -113,7 +116,9 @@ Wait at least 3 seconds between back-to-back tests (or adjust `cooldownSeconds`)
 
 ### Custom Sound & System Fallback
 
-No proprietary voice clip is bundled with this repository. When a matching mail notification arrives, JARVISMail Notification resolves the audio file in this order:
+Because the original JARVIS voice clip cannot be bundled on GitHub or the Omarchy Plugin Marketplace due to audio licensing restrictions (apologies!), the plugin defaults to a standard system notification sound out of the box. To add your own voice alert, generate a British AI butler voice clip on **[Fish Audio](https://fish.audio)**, export it as `.wav` (or `.ogg`), and save it to `~/.local/share/sounds/jarvis-proton-mail.wav` (or configure `soundPath` in `~/.config/jarvismail/config.json`).
+
+When a matching mail notification arrives, JARVISMail Notification resolves the audio file in this order:
 
 1. `soundPath` in `~/.config/jarvismail/config.json` (if configured and present)
 2. `~/.local/share/sounds/jarvis-proton-mail.wav` (drop any custom `.wav`/`.ogg` clip here—no config file required; legacy `~/.config/jarvismail/custom.wav` is also checked)
