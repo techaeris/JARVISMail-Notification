@@ -2,8 +2,9 @@
 """Standalone Linux D-Bus mail notification audio daemon for JARVISMail Notification.
 
 Watches org.freedesktop.Notifications Notify calls on the user session bus using
-standard preinstalled Linux tooling (dbus-monitor) and plays the bundled JARVIS
-alert sound (or a user-configured override) via pw-play, paplay, or ffplay.
+standard preinstalled Linux tooling (dbus-monitor) and plays a user-configured
+alert sound (or a standard freedesktop system fallback) via pw-play, paplay, or
+ffplay.
 """
 
 from __future__ import annotations
@@ -25,6 +26,12 @@ DEFAULT_VOLUME = 0.6
 DEFAULT_COOLDOWN_SECONDS = 3.0
 DEFAULT_RESPECT_DND = True
 DEFAULT_SILENCE_WHILE_LOCKED = True
+PLAYBACK_TIMEOUT_SECONDS = 15.0
+SYSTEM_FALLBACK_SOUNDS = (
+    Path("/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"),
+    Path("/usr/share/sounds/freedesktop/stereo/message.oga"),
+    Path("/usr/share/sounds/freedesktop/stereo/bell.oga"),
+)
 DEFAULT_MATCH_APPS = [
     "Proton Mail",
     "Thunderbird",
@@ -59,16 +66,13 @@ def state_dir() -> Path:
     return base
 
 
-def bundled_sound_path() -> Path:
-    script_dir = Path(__file__).resolve().parent
-    candidates = [
-        script_dir / "assets" / "jarvis-mail.wav",
-        script_dir.parent / "assets" / "jarvis-mail.wav",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    return candidates[0]
+def data_dir() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    return Path(xdg) if xdg else Path.home() / ".local" / "share"
+
+
+def default_user_sound_path() -> Path:
+    return data_dir() / "sounds" / "jarvis-proton-mail.wav"
 
 
 def expand_path(raw: str) -> Path:
@@ -163,13 +167,17 @@ def resolve_sound_file(cfg: dict[str, Any]) -> Path | None:
         if candidate.is_file():
             return candidate
 
-    custom = config_dir() / "custom.wav"
-    if custom.is_file():
-        return custom
+    user_sound = default_user_sound_path()
+    if user_sound.is_file():
+        return user_sound
 
-    bundled = bundled_sound_path()
-    if bundled.is_file():
-        return bundled
+    legacy_custom = config_dir() / "custom.wav"
+    if legacy_custom.is_file():
+        return legacy_custom
+
+    for fallback in SYSTEM_FALLBACK_SOUNDS:
+        if fallback.is_file():
+            return fallback
 
     return None
 
@@ -579,7 +587,12 @@ def matches_mail_client(
     return False
 
 
-def play_sound(sound_path: Path, volume: float, verbose: bool = False) -> bool:
+def play_sound(
+    sound_path: Path,
+    volume: float,
+    verbose: bool = False,
+    timeout: float = PLAYBACK_TIMEOUT_SECONDS,
+) -> bool:
     clamped = max(0.0, min(2.0, volume))
     vol_str = f"{round(clamped, 3):g}"
     cmd: list[str] | None = None
@@ -614,17 +627,73 @@ def play_sound(sound_path: Path, volume: float, verbose: bool = False) -> bool:
         print(f"jarvismail-daemon: running {' '.join(cmd)}", file=sys.stderr)
 
     try:
-        subprocess.Popen(
+        proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            timeout=timeout,
+            check=False,
         )
-        return True
+        if proc.returncode != 0 and verbose:
+            print(
+                f"jarvismail-daemon: audio player exited with code {proc.returncode}",
+                file=sys.stderr,
+            )
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        print(
+            f"jarvismail-daemon: audio playback timed out after {timeout:g}s and was terminated",
+            file=sys.stderr,
+        )
+        return False
     except OSError as exc:
         print(f"jarvismail-daemon: failed to play sound: {exc}", file=sys.stderr)
         return False
+
+
+class AlertRunner:
+    """Single-instance in-flight guard for alert playback with hard timeouts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._in_flight = False
+
+    @property
+    def in_flight(self) -> bool:
+        with self._lock:
+            return self._in_flight
+
+    def try_play_async(
+        self, sound_path: Path, volume: float, verbose: bool = False
+    ) -> bool:
+        with self._lock:
+            if self._in_flight:
+                return False
+            self._in_flight = True
+
+        def _worker() -> None:
+            try:
+                play_sound(
+                    sound_path,
+                    volume,
+                    verbose=verbose,
+                    timeout=PLAYBACK_TIMEOUT_SECONDS,
+                )
+            finally:
+                with self._lock:
+                    self._in_flight = False
+
+        try:
+            thread = threading.Thread(
+                target=_worker, name="alert-player", daemon=True
+            )
+            thread.start()
+        except RuntimeError:
+            with self._lock:
+                self._in_flight = False
+            return False
+        return True
 
 
 class NotifyParser:
@@ -730,7 +799,12 @@ def main() -> int:
         cfg = config_loader.get()
         sound = resolve_sound_file(cfg)
         if not sound:
-            print("jarvismail-daemon: alert sound file not found.", file=sys.stderr)
+            print(
+                "jarvismail-daemon: no alert sound file found "
+                "(checked config soundPath, ~/.local/share/sounds/jarvis-proton-mail.wav, "
+                "and freedesktop system sounds).",
+                file=sys.stderr,
+            )
             return 1
         return 0 if play_sound(sound, cfg["volume"], verbose=True) else 1
 
@@ -758,6 +832,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
 
     last_played = 0.0
+    alert_runner = AlertRunner()
     match_rule = (
         "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
     )
@@ -790,6 +865,14 @@ def main() -> int:
             if not matches_mail_client(app_name, summary, body, cfg["matchApps"]):
                 continue
 
+            if alert_runner.in_flight:
+                if args.verbose:
+                    print(
+                        f"jarvismail-daemon: alert already in flight, skipping alert for {app_name!r}",
+                        file=sys.stderr,
+                    )
+                continue
+
             if cfg["silenceWhileLocked"] and (
                 login1_tracker.is_silenced or is_session_locked()
             ):
@@ -819,16 +902,21 @@ def main() -> int:
 
             sound = resolve_sound_file(cfg)
             if not sound:
-                print("jarvismail-daemon: alert sound file not found.", file=sys.stderr)
-                continue
-
-            last_played = now
-            if args.verbose:
                 print(
-                    f"jarvismail-daemon: matched mail notification app={app_name!r} summary={summary!r}",
+                    "jarvismail-daemon: no alert sound file found "
+                    "(checked config soundPath, ~/.local/share/sounds/jarvis-proton-mail.wav, "
+                    "and freedesktop system sounds).",
                     file=sys.stderr,
                 )
-            play_sound(sound, cfg["volume"], verbose=args.verbose)
+                continue
+
+            if alert_runner.try_play_async(sound, cfg["volume"], verbose=args.verbose):
+                last_played = now
+                if args.verbose:
+                    print(
+                        f"jarvismail-daemon: matched mail notification app={app_name!r} summary={summary!r}",
+                        file=sys.stderr,
+                    )
 
         if monitor_proc.poll() is None:
             monitor_proc.terminate()

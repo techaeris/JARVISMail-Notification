@@ -19,15 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Audio Asset Disclaimer (`assets/jarvis-mail.wav`):
-
-The MIT License above applies to all source code, scripts, manifests, service
-units, and documentation in this repository. The bundled voice audio asset
-(`assets/jarvis-mail.wav`) is provided strictly for personal, non-commercial
-desktop use. Do not redistribute, monetize, or use the bundled audio clip in
-commercial products or public broadcasts. You may replace it at any time with
-your own audio file via `~/.config/jarvismail/custom.wav` or `soundPath` in
-`~/.config/jarvismail/config.json`.

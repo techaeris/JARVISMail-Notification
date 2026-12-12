@@ -7,7 +7,7 @@
 > [!NOTE]
 > **Unmaintained / Fork-Friendly Notice:** This project is shared **as-is** and is **not actively maintained**. Issues and pull requests may not be monitored or answered. Anyone is welcome to use, fork, or modify it however they wish.
 
-Plays a JARVIS-style *"You've got mail... Sir"* audio alert whenever a desktop mail notification arrives. Ships as a first-class **Omarchy 4.5 / 4.6+** native shell service plugin (`omarchy plugin add`) and also includes a lightweight **standalone Linux D-Bus daemon** that works on any Linux desktop.
+Plays a customizable desktop audio alert (such as your own JARVIS-style clip, or an automatic freedesktop system sound fallback) whenever a desktop mail notification arrives. Ships as a first-class **Omarchy 4.5 / 4.6+** native shell service plugin (`omarchy plugin add`) and also includes a lightweight **standalone Linux D-Bus daemon** that works on any Linux desktop.
 
 ## Features
 
@@ -15,8 +15,8 @@ Plays a JARVIS-style *"You've got mail... Sir"* audio alert whenever a desktop m
 - **Omarchy 4.5 / 4.6+ Native Service Integration:** Runs directly inside `omarchy-shell` as a `"service"` plugin with zero extra Quickshell processes and zero idle polling.
 - **Universal Linux Standalone Fallback:** Includes a standard-library Python D-Bus listener + `systemd --user` service for Arch, Fedora, Ubuntu, GNOME, KDE Plasma, Sway, Hyprland, and other Linux desktops.
 - **Do Not Disturb, Lock Screen & Suspend Aware:** Automatically silences audio alerts while Do Not Disturb is active (`respectDnd: true`) or whenever the desktop session is locked or preparing to suspend (`silenceWhileLocked: true`). Checks Omarchy's DND and lock state (`omarchy-shell notifications isDnd`, `quiet.json`, `omarchy-shell lock status`, `omarchy-hyprland-session-locked`), `systemd-logind` (`LockedHint` and `PreparingForSleep` / `PrepareForSleep`), and common desktop DND/screensaver states in standalone mode (`gsettings`, KDE Plasma, `dunst`, `swaync`, `mako`, `xfce4-notifyd`).
-- **Burst Cooldown:** Built-in 3-second cooldown prevents overlapping voices when multiple emails arrive at once.
-- **Custom Audio & Volume:** Tuned default volume (`0.6`) with live overrides for volume, cooldown, mail client filters, DND behavior, or your own `.wav`/`.ogg` alert sound.
+- **Burst Cooldown & Concurrency Guard:** Built-in 3-second cooldown, single-instance in-flight guard, and hard process timeouts prevent overlapping audio or stacked background processes when multiple emails arrive at once.
+- **Custom Audio & System Sound Fallback:** No proprietary voice clip is bundled. Tuned default volume (`0.6`) with live overrides for volume, cooldown, mail client filters, DND behavior, your own `.wav`/`.ogg` alert sound, and automatic fallback to standard preinstalled freedesktop system sounds.
 
 ## Quick Install on Omarchy (4.5 / 4.6+)
 
@@ -42,7 +42,7 @@ cd JARVISMail-Notification
 ./standalone/install.sh
 ```
 
-The installer copies the daemon and audio clip to `~/.local/share/jarvismail/`, installs the user unit to `~/.config/systemd/user/jarvismail.service`, and runs:
+The installer copies the daemon to `~/.local/share/jarvismail/`, installs the user unit to `~/.config/systemd/user/jarvismail.service`, and runs:
 
 ```bash
 systemctl --user enable --now jarvismail.service
@@ -111,9 +111,15 @@ notify-send -a "Thunderbird" "Thunderbird" "New message"
 
 Wait at least 3 seconds between back-to-back tests (or adjust `cooldownSeconds`) so the burst cooldown does not suppress the second alert.
 
-### Custom Sound Drop-In
+### Custom Sound & System Fallback
 
-Drop any `.wav` file at `~/.config/jarvismail/custom.wav` to replace the bundled clip automatically—no config file required.
+No proprietary voice clip is bundled with this repository. When a matching mail notification arrives, JARVISMail Notification resolves the audio file in this order:
+
+1. `soundPath` in `~/.config/jarvismail/config.json` (if configured and present)
+2. `~/.local/share/sounds/jarvis-proton-mail.wav` (drop any custom `.wav`/`.ogg` clip here—no config file required; legacy `~/.config/jarvismail/custom.wav` is also checked)
+3. Automatic preinstalled freedesktop/system sound fallback (`/usr/share/sounds/freedesktop/stereo/message-new-instant.oga`, `message.oga`, or `bell.oga`)
+
+If none of these files exist on your system, the plugin logs a clear message and skips playback cleanly.
 
 ### Configuration (`~/.config/jarvismail/config.json`)
 
@@ -125,7 +131,7 @@ Both the Omarchy service plugin and the standalone daemon read `~/.config/jarvis
   "cooldownSeconds": 3,
   "respectDnd": true,
   "silenceWhileLocked": true,
-  "soundPath": "~/.config/jarvismail/custom.ogg",
+  "soundPath": "~/.local/share/sounds/jarvis-proton-mail.wav",
   "matchApps": [
     "Proton Mail",
     "Thunderbird",
@@ -173,7 +179,6 @@ rm -f ~/.local/bin/omarchy-auto-dnd-lock ~/.config/systemd/user/omarchy-auto-dnd
 systemctl --user daemon-reload
 ```
 
-## License & Audio Attribution Notice
+## License
 
-- **Code:** Licensed under the [MIT License](LICENSE).
-- **Audio Asset (`assets/jarvis-mail.wav`):** The bundled JARVIS-style voice clip is provided strictly for **personal, non-commercial desktop use**. Please replace it with your own audio file if you intend to redistribute or use this project in any commercial setting.
+Licensed under the [MIT License](LICENSE).

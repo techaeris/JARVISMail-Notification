@@ -38,9 +38,18 @@ Item {
     const xdg = Quickshell.env("XDG_CONFIG_HOME")
     return (xdg ? xdg : root.homeDir + "/.config") + "/jarvismail"
   }
+  readonly property string dataDir: {
+    const xdg = Quickshell.env("XDG_DATA_HOME")
+    return xdg ? xdg : root.homeDir + "/.local/share"
+  }
   readonly property string configPath: root.configDir + "/config.json"
-  readonly property string customSoundPath: root.configDir + "/custom.wav"
-  readonly property string bundledSoundPath: root.fileUrlToPath(String(Qt.resolvedUrl("assets/jarvis-mail.wav")))
+  readonly property string defaultUserSoundPath: root.dataDir + "/sounds/jarvis-proton-mail.wav"
+  readonly property string legacyCustomSoundPath: root.configDir + "/custom.wav"
+  readonly property var systemFallbackSoundPaths: [
+    "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga",
+    "/usr/share/sounds/freedesktop/stereo/message.oga",
+    "/usr/share/sounds/freedesktop/stereo/bell.oga"
+  ]
 
   readonly property string omarchyStateDir: {
     const xdg = Quickshell.env("XDG_STATE_HOME")
@@ -67,20 +76,9 @@ Item {
   property bool historyInitialized: false
   property double startedAtSec: Date.now() / 1000.0
   property double lastPlayedMs: 0
+  property bool alertInFlight: false
   property var seenKeys: ({})
   property var seenOrder: []
-
-  function fileUrlToPath(url) {
-    const text = String(url || "")
-    if (text.indexOf("file://") === 0) {
-      try {
-        return decodeURIComponent(text.slice(7))
-      } catch (e) {
-        return text.slice(7)
-      }
-    }
-    return text
-  }
 
   function expandHome(path) {
     const text = String(path || "").trim()
@@ -214,52 +212,78 @@ Item {
   }
 
   function playAlert() {
-    const preferred = root.configuredSoundPath ? root.configuredSoundPath : root.customSoundPath
-    const script =
-      'sound="$1"; [ -f "$sound" ] || sound="$2"; [ -f "$sound" ] || exit 0; ' +
-      'if [ "$4" = "1" ] && command -v omarchy-shell >/dev/null 2>&1; then ' +
-      '  dnd=$(OMARCHY_SHELL_IPC_TIMEOUT=0.5 omarchy-shell notifications isDnd 2>/dev/null || true); ' +
-      '  [ "$dnd" = "on" ] && exit 0; ' +
-      'fi; ' +
-      'if [ "$5" = "1" ]; then ' +
-      '  if command -v omarchy-shell >/dev/null 2>&1; then ' +
-      '    lock_json=$(OMARCHY_SHELL_IPC_TIMEOUT=0.5 omarchy-shell lock status 2>/dev/null || true); ' +
-      '    case "$lock_json" in *\\"locked\\":true*|*\\"requested\\":true*|*\\"sessionLocked\\":true*|*\\"secure\\":true*) exit 0 ;; esac; ' +
-      '  fi; ' +
-      '  if command -v omarchy-hyprland-session-locked >/dev/null 2>&1; then ' +
-      '    omarchy-hyprland-session-locked >/dev/null 2>&1 && exit 0; ' +
-      '  fi; ' +
-      '  if command -v loginctl >/dev/null 2>&1; then ' +
-      '    lh=$(loginctl show-session "${XDG_SESSION_ID:-auto}" -p LockedHint --value 2>/dev/null || true); ' +
-      '    [ "$lh" = "yes" ] && exit 0; ' +
-      '  elif command -v gdbus >/dev/null 2>&1; then ' +
-      '    lh=$(gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1/session/auto ' +
-      '      --method org.freedesktop.DBus.Properties.Get org.freedesktop.login1.Session LockedHint 2>/dev/null || true); ' +
-      '    case "$lh" in *true*) exit 0 ;; esac; ' +
-      '  fi; ' +
-      '  if command -v busctl >/dev/null 2>&1; then ' +
-      '    slp=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null || true); ' +
-      '    case "$slp" in *true*) exit 0 ;; esac; ' +
-      '  elif command -v gdbus >/dev/null 2>&1; then ' +
-      '    slp=$(gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 ' +
-      '      --method org.freedesktop.DBus.Properties.Get org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null || true); ' +
-      '    case "$slp" in *true*) exit 0 ;; esac; ' +
-      '  fi; ' +
-      'fi; ' +
-      'if command -v pw-play >/dev/null 2>&1; then exec pw-play "--volume=$3" "$sound"; ' +
-      'elif command -v paplay >/dev/null 2>&1; then exec paplay "$sound"; ' +
-      'elif command -v ffplay >/dev/null 2>&1; then exec ffplay -nodisp -autoexit -loglevel quiet "$sound"; fi'
-    Quickshell.execDetached([
-      "sh", "-c", script, "_",
-      preferred,
-      root.bundledSoundPath,
-      root.formatVolume(root.volume),
-      root.respectDnd ? "1" : "0",
-      root.silenceWhileLocked ? "1" : "0"
-    ])
+    if (root.alertInFlight || alertProcess.running) return
+    root.alertInFlight = true
+    try {
+      const script =
+        'sound=""; ' +
+        'for candidate in "$1" "$2" "$3" "$4" "$5" "$6"; do ' +
+        '  if [ -n "$candidate" ] && [ -f "$candidate" ]; then sound="$candidate"; break; fi; ' +
+        'done; ' +
+        'if [ -z "$sound" ]; then ' +
+        '  echo "no alert sound file found (checked config soundPath, ~/.local/share/sounds/jarvis-proton-mail.wav, and freedesktop system sounds)" >&2; ' +
+        '  exit 0; ' +
+        'fi; ' +
+        'if [ "$8" = "1" ] && command -v omarchy-shell >/dev/null 2>&1; then ' +
+        '  dnd=$(OMARCHY_SHELL_IPC_TIMEOUT=0.5 timeout -k 2 5 omarchy-shell notifications isDnd 2>/dev/null || true); ' +
+        '  [ "$dnd" = "on" ] && exit 0; ' +
+        'fi; ' +
+        'if [ "$9" = "1" ]; then ' +
+        '  if command -v omarchy-shell >/dev/null 2>&1; then ' +
+        '    lock_json=$(OMARCHY_SHELL_IPC_TIMEOUT=0.5 timeout -k 2 5 omarchy-shell lock status 2>/dev/null || true); ' +
+        '    case "$lock_json" in *\\"locked\\":true*|*\\"requested\\":true*|*\\"sessionLocked\\":true*|*\\"secure\\":true*) exit 0 ;; esac; ' +
+        '  fi; ' +
+        '  if command -v omarchy-hyprland-session-locked >/dev/null 2>&1; then ' +
+        '    timeout -k 2 5 omarchy-hyprland-session-locked >/dev/null 2>&1 && exit 0; ' +
+        '  fi; ' +
+        '  if command -v loginctl >/dev/null 2>&1; then ' +
+        '    lh=$(timeout -k 2 5 loginctl show-session "${XDG_SESSION_ID:-auto}" -p LockedHint --value 2>/dev/null || true); ' +
+        '    [ "$lh" = "yes" ] && exit 0; ' +
+        '  elif command -v gdbus >/dev/null 2>&1; then ' +
+        '    lh=$(timeout -k 2 5 gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1/session/auto ' +
+        '      --method org.freedesktop.DBus.Properties.Get org.freedesktop.login1.Session LockedHint 2>/dev/null || true); ' +
+        '    case "$lh" in *true*) exit 0 ;; esac; ' +
+        '  fi; ' +
+        '  if command -v busctl >/dev/null 2>&1; then ' +
+        '    slp=$(timeout -k 2 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null || true); ' +
+        '    case "$slp" in *true*) exit 0 ;; esac; ' +
+        '  elif command -v gdbus >/dev/null 2>&1; then ' +
+        '    slp=$(timeout -k 2 5 gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 ' +
+        '      --method org.freedesktop.DBus.Properties.Get org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null || true); ' +
+        '    case "$slp" in *true*) exit 0 ;; esac; ' +
+        '  fi; ' +
+        'fi; ' +
+        'if command -v pw-play >/dev/null 2>&1; then exec timeout -k 2 15 pw-play "--volume=$7" "$sound"; ' +
+        'elif command -v paplay >/dev/null 2>&1; then exec timeout -k 2 15 paplay "$sound"; ' +
+        'elif command -v ffplay >/dev/null 2>&1; then exec timeout -k 2 15 ffplay -nodisp -autoexit -loglevel quiet "$sound"; ' +
+        'else echo "no supported audio player found (pw-play, paplay, or ffplay)" >&2; fi'
+
+      alertProcess.command = [
+        "sh", "-c", script, "_",
+        root.configuredSoundPath,
+        root.defaultUserSoundPath,
+        root.legacyCustomSoundPath,
+        root.systemFallbackSoundPaths[0],
+        root.systemFallbackSoundPaths[1],
+        root.systemFallbackSoundPaths[2],
+        root.formatVolume(root.volume),
+        root.respectDnd ? "1" : "0",
+        root.silenceWhileLocked ? "1" : "0"
+      ]
+      alertWatchdog.restart()
+      alertProcess.running = true
+      if (!alertProcess.running) {
+        alertWatchdog.stop()
+        root.alertInFlight = false
+      }
+    } catch (e) {
+      alertWatchdog.stop()
+      root.alertInFlight = false
+    }
   }
 
   function maybePlayForEntry(entry) {
+    if (root.alertInFlight || alertProcess.running) return
     quietReader.reload()
     if (!root.quietFileHasValue) legacyReader.reload()
     root.refreshDnd()
@@ -315,6 +339,45 @@ Item {
       root.maybePlayForEntry(entry)
     }
     root.historyInitialized = true
+  }
+
+  // Single-instance alert playback process with lifecycle tracking.
+  Process {
+    id: alertProcess
+    running: false
+
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const msg = String(text || "").trim()
+        if (msg !== "") console.warn("jarvismail:", msg)
+      }
+    }
+
+    onExited: {
+      alertWatchdog.stop()
+      root.alertInFlight = false
+    }
+
+    onRunningChanged: {
+      if (!running) {
+        alertWatchdog.stop()
+        root.alertInFlight = false
+      }
+    }
+  }
+
+  Timer {
+    id: alertWatchdog
+    interval: 45000
+    repeat: false
+    onTriggered: {
+      if (alertProcess.running) {
+        console.warn("jarvismail: alert process exceeded watchdog deadline; terminating")
+        alertProcess.running = false
+      }
+      root.alertInFlight = false
+    }
   }
 
   // User config watcher (~/.config/jarvismail/config.json).

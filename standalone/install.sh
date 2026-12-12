@@ -2,7 +2,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/jarvismail"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -26,8 +25,8 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   cat <<USAGE
 Usage: ./standalone/install.sh [--uninstall]
 
-Installs the JARVISMail Notification standalone D-Bus daemon and bundled audio
-clip into ~/.local/share/jarvismail/ and enables the systemd --user service.
+Installs the JARVISMail Notification standalone D-Bus daemon into
+~/.local/share/jarvismail/ and enables the systemd --user service.
 No root/sudo privileges are required.
 USAGE
   exit 0
@@ -47,10 +46,9 @@ if ! command -v pw-play >/dev/null 2>&1 \
   echo "Install pipewire, pulseaudio-utils, or ffmpeg for audio playback." >&2
 fi
 
-mkdir -p "$INSTALL_DIR/assets" "$SYSTEMD_USER_DIR"
+mkdir -p "$INSTALL_DIR" "$SYSTEMD_USER_DIR"
 
 install -m 0755 "$SCRIPT_DIR/jarvismail-daemon.py" "$INSTALL_DIR/jarvismail-daemon.py"
-install -m 0644 "$REPO_ROOT/assets/jarvis-mail.wav" "$INSTALL_DIR/assets/jarvis-mail.wav"
 install -m 0644 "$SCRIPT_DIR/jarvismail.service" "$SYSTEMD_USER_DIR/$SERVICE_NAME"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
@@ -63,6 +61,12 @@ else
   echo "  systemctl --user daemon-reload && systemctl --user enable --now $SERVICE_NAME"
 fi
 
+echo ""
+echo "Audio setup:"
+echo "  No proprietary voice clip is bundled. Drop any custom .wav/.ogg clip at"
+echo "  ~/.local/share/sounds/jarvis-proton-mail.wav (or set soundPath in"
+echo "  ~/.config/jarvismail/config.json), or rely on the automatic freedesktop"
+echo "  system sound fallback."
 echo ""
 echo "Test it with:"
 echo '  notify-send -a "Proton Mail" "Proton Mail" "New message"'
