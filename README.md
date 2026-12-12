@@ -2,7 +2,7 @@
 
 ![JARVISMail Notification](assets/banner.jpg)
 
-[![Omarchy Plugin Marketplace](https://img.shields.io/badge/Omarchy-Plugin_Marketplace-14b8a6?style=for-the-badge&logo=linux&logoColor=white)](https://plugins.omarchy.org)
+[![Omarchy Plugin Marketplace](https://img.shields.io/badge/Omarchy-Plugin_Marketplace-14b8a6?style=for-the-badge&logo=linux&logoColor=white)](https://omarchyplugins.com/plugin.html?id=io.github.techaeris.jarvismail-notification)
 
 > [!NOTE]
 > **Unmaintained / Fork-Friendly Notice:** This project is shared **as-is** and is **not actively maintained**. Issues and pull requests may not be monitored or answered. Anyone is welcome to use, fork, or modify it however they wish.
